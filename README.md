@@ -1,76 +1,112 @@
-# StreamMind — Streaming Agent #2: Marketing Copy Generator
+# StreamMind — Streaming Agent #1: Content Tagger
 
-**Part of the [StreamMind](https://github.com/YOUR_USERNAME) AI Product Builder portfolio — 27 agents across streaming, PM automation, and pharma.**
+**Part of the [StreamMind](https://github.com/shreya-patel-PM) AI Product Builder portfolio — 27 agents across streaming, PM automation, and pharma.**
 
 ## What it does
 
-Takes a single Notion title brief (synopsis, audience, key beats) and generates six surface-specific marketing copy variants — each taking a different angle on the same story:
+Reads each title's synopsis and metadata from the StreamMind Airtable catalog, picks 5–8 tags from a fixed controlled vocabulary of 35 tags across 6 categories, records a confidence score (1–10) and reasoning, and writes all fields back to the catalog.
 
-| Surface | Max chars |
-|---|---|
-| Trailer Hook | 80 |
-| Social Caption | 280 |
-| Email Subject | 60 |
-| Push Notification | 90 |
-| App Store Description | 170 |
-| Homepage Hero | 120 |
-
-Output writes to a Notion "Copy Drafts" database and posts a summary to Slack #copy-review.
+The controlled vocabulary is the engineering judgment most "AI tagger" demos miss. Without it, Claude generates freeform tags ("Heartwarming," "Atmospheric Vibe") that are useless for downstream recommendation systems. Constraining to a fixed taxonomy is what makes the output production-grade.
 
 ## Architecture
 
-12-module Make.com scenario:
-Scheduler → Notion Search Database Items → Iterator → Set Variable (system_prompt) → Set Variable (user_message) → Create JSON → HTTP Anthropic API → Set Variable (cleaned_json) → Parse JSON → Notion Create Database Item → Slack → Notion Update Database Item
+9-module Make.com scenario:
+Airtable Search Records (filter: Tag Status = Untagged)
 
-**Stack:** Make.com · Notion · Claude API (Sonnet 4.5) · Slack
+→ Iterator
 
-## Key design decision: flat schema over arrays
+→ Set Variable (system_prompt — 35-tag vocabulary + 6 rules)
 
-The Claude prompt originally returned a `variants[]` array with 6 objects. Make's chip picker can't address specific array positions — it only offers `variants[]: copy` which iterates all 6, not `variants[1].copy` vs `variants[2].copy`.
+→ Set Variable (user_message — title + synopsis + metadata)
 
-**Fix:** Flattened the output schema to 19 individual fields (`trailer_hook_copy`, `trailer_hook_angle`, `trailer_hook_confidence`, `social_caption_copy`, etc.). Each field maps 1-to-1 to a Notion database column via Make's chip picker. No `get()`, no `map()`, no array index gymnastics.
+→ Create JSON (assembles Anthropic API body)
 
-This is order-independent by design — the array approach depended on Claude returning surfaces in the same order every time (not guaranteed).
+→ HTTP Claude API (body is the Create JSON output, no manual JSON)
 
-## Sample briefs tested
+→ Set Variable (strip markdown fences from response)
 
-Three briefs with deliberately different voice registers:
+→ Parse JSON
 
-1. **The Light Between Tides** — prestige drama, hushed and literary
-2. **Last Call at Neon City** — genre-stylized, neon-propulsive
-3. **Crumbs** — gentle comfort reality
+→ Airtable Update Record (writes 4 fields, marks Tag Status = AI Tagged)
 
-All three processed end-to-end with distinct voice registers confirmed across all six surfaces.
+**Stack:** Make.com · Airtable · Claude API (Sonnet 4.5)
+
+## The taxonomy (locked controlled vocabulary)
+
+35 tags across 6 categories. Agent picks 5–8 per title.
+
+| Category | Tags |
+|---|---|
+| Mood | Atmospheric, Comforting, Intense, Melancholy, Playful, Suspenseful, Uplifting |
+| Pace | Slow-Burn, Twisty, Fast-Paced, Meditative, Procedural |
+| Themes | Family, Grief, Class, Identity, Justice, Power, Memory, Survival, Coming-of-Age |
+| Setting | Urban, Rural, Coastal, Period, Near-Future, International |
+| Format | Ensemble, Single-Lead, Anthology, Interconnected-Stories |
+| Audience | Adult-Drama, Crossover, Family-Friendly, YA-Adjacent |
 
 ## Prompt design
 
-- Six mandatory angles enforced: emotional, plot-tease, audience-callout, mood, character-led, premise-shock — prevents the "six slight rewordings" failure mode
-- On-brand confidence score (1-10) per variant surfaces which need the most editing
-- Overall brand note captures the tonal through-line across all six variants
-- Fence prevention at the prompt level ("Begin with { and end with }") instead of post-processing string-replace
+System prompt enforces 6 rules:
+
+1. **Controlled vocabulary only** — pick from the 35 tags, never invent synonyms or variants
+2. **Specific over generic** — prefer "Grief" + "Family" over generic "Adult-Drama"
+3. **5–8 tags total** — skip categories that don't fit rather than padding with weak tags
+4. **Multiple tags within a category** — allowed only when the title genuinely spans both
+5. **Confidence calibration** — 7–8 for clear titles, 5–6 for ambiguous, 3–4 for vague synopses, 9–10 only for unambiguous rich synopses
+6. **Reasoning specifics** — must name what was clear AND what was ambiguous
+
+## Prompt validation (before Make wiring)
+
+Validated on claude.ai with 3 test titles before touching Make:
+
+| Test case | Title | Result | Confidence |
+|---|---|---|---|
+| Clear case | "The Ironworks" — 1970s Pittsburgh steel workers | 8 tags, correct categories | 9 |
+| Vague case | "The Crossing" — "a woman makes a difficult choice" | 5 tags, appropriately cautious | 3 |
+| Synonym trap | "Crystal Coast" — "heartwarming romantic comedy" | Mapped to Comforting + Uplifting + Playful, did NOT invent tags | 7 |
+
+All three calibrated correctly. Prompt validated independently before infrastructure wiring.
+
+## Key design decision: the Set Variable + Create JSON + HTTP pattern
+
+This build's headline learning wasn't the tagger — it was discovering the definitive pattern for calling APIs with JSON bodies in Make.com.
+
+**The problem:** Make's HTTP module auto-escapes content when you construct JSON manually in the body field. Synopses with quotes, newlines, or special characters produce `bad control character at position N` errors. More escaping makes it worse — Make's auto-escape and manual escaping stack unpredictably.
+
+**The fix:**
+1. Build prompt and user message in **Set Variable** modules (plain text, no JSON syntax)
+2. Use Make's native **Create JSON** module to assemble the API body
+3. HTTP module just pipes the Create JSON output — never constructs JSON manually
+
+Make handles its own JSON escaping correctly. We never write JSON syntax ourselves. This pattern now goes into every future StreamMind agent.
+
+## Results
+
+- All 15 catalog titles processed end-to-end
+- Tag Status filter prevents reprocessing on subsequent runs
+- Confidence scores range from 3–9 (real calibration, not all 8s)
+- Reasoning fields name specific ambiguities per title
 
 ## Problems solved during build
 
 | Problem | Solution |
 |---|---|
-| Make's Watch Data Source Items trigger unreliable for Notion | Replaced with Scheduler + Search Database Items (filter: Generate = true AND Status ≠ Drafted) |
-| Notion rich-text object chips don't return plain text | Drill into plain-text sub-fields in the chip picker |
-| Claude wraps JSON in markdown fences | Prompt-level fix ("Begin with { and end with }") — cleaner than post-processing strip |
-| Make can't address array positions in chip picker | Flattened output schema from 6-object array to 19 flat fields |
+| JSON body escaping errors in Make HTTP module | Set Variable + Create JSON + HTTP pattern — never construct JSON manually |
+| Claude wrapping output in markdown fences | Prompt-level fix ("Begin your response with the { character") |
+| Airtable reprocessing tagged titles | Tag Status field filter: only fetch rows where Tag Status is empty |
 
-## What "shipped" looks like
+## Stretch (future)
 
-- [x] 3 sample briefs processed end-to-end
-- [x] Copy Drafts database populated with 6 distinct variants per brief
-- [x] Slack #copy-review notifications delivered
-- [x] Voice differentiation confirmed across 3 different registers
-- [x] No reprocessing on second run (Status flag prevents re-trigger)
+- Streamlit twin for interactive recruiter demo
+- Expand taxonomy from 35 to ~60 tags as catalog grows
+- Human-in-the-loop review: Tag Status flow Untagged → AI Tagged → Human Reviewed
+- Tag co-occurrence learning for recommendation click-through correlation
 
 ## Related agents
 
-- [Streaming #1 — Content Tagger](https://github.com/YOUR_USERNAME/streammind-streaming1-content-tagger) — catalog tagging with controlled vocabulary
-- [Streaming #8 — A/B Analyzer](https://github.com/YOUR_USERNAME/streammind-streaming8-ab-analyzer) — experiment analysis with structured recommendations
-- [Streaming #13 — Monday Digest](https://github.com/YOUR_USERNAME/streammind-streaming13-monday-digest) — weekly viewership analytics
+- [Streaming #2 — Copy Generator](https://github.com/shreya-patel-PM/streammind-streaming2-copy-generator) — marketing copy variants from title briefs
+- [Streaming #8 — A/B Analyzer](https://github.com/shreya-patel-PM/streammind-streaming8-ab-analyzer) — experiment analysis with structured recommendations
+- [Streaming #13 — Monday Digest](https://github.com/shreya-patel-PM/streammind-streaming13-monday-digest) — weekly viewership analytics
 
 ## License
 
